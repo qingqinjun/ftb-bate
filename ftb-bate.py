@@ -6,7 +6,8 @@ ftb-bate —— FTB Quests 任务书自动生成器（白板安全版 · SNBT �
 特性：
   - 所有 cfg 键通过 C() 兜底，缺键不崩
   - 输出 FTB Quests 1.20.1 原生 .snbt 格式
-  - 先生成 data.snbt / chapter_groups.snbt，再逐章生成并写入 group 字段
+  - 先生成 quests/data.snbt、quests/chapter_groups.snbt，
+    再逐章生成到 quests/chapters/ 并写入 group 字段
   - 任务要求 tasks: [] 正确包裹
   - 奖励内嵌，无 reward_tables
   - BOSS 击杀固定 1，普通怪 3~10，描述自动对齐
@@ -540,10 +541,19 @@ def chapter_context(chapter_index):
         "task_types": ch.get("task_types", ["item", "checkmark"]),
         "icon": ch.get("icon", ""),
         "group_index": ch["_group_index"],
+        "order_index": ch["_chapter_in_group"],
     }
 
 
 # ==================== 提示词 ====================
+def _batch_window(pool, batch_index, size):
+    """按批次轮换取一段 ID：同一章内先取完整个池子，再从头循环。"""
+    if size <= 0 or len(pool) <= size:
+        return list(pool)
+    start = batch_index * size
+    return [pool[(start + i) % len(pool)] for i in range(size)]
+
+
 def _prompt_zh(ctx, chapter_index, batch_index, already, item_pool, struct_pool,
                entity_pool, allowed, batch_size, mcmod_section=""):
     prev_keys = [q["key"] for q in already]
@@ -571,8 +581,8 @@ def _prompt_zh(ctx, chapter_index, batch_index, already, item_pool, struct_pool,
         type_lines.append('kill 类型：必须从【可用实体 ID】里选')
     type_hint = "本章允许的任务类型：\n- " + "\n- ".join(type_lines)
     pack_intro = C("PACK_INTRO", "")
-    sample_items = item_pool[:100]
-    sample_entities = entity_pool[:50]
+    sample_items = _batch_window(item_pool, batch_index, int(C("PROMPT_ITEM_SAMPLE", 100)))
+    sample_entities = _batch_window(entity_pool, batch_index, int(C("PROMPT_ENTITY_SAMPLE", 50)))
     return f"""你是 Minecraft FTB Quests 资深任务书设计师。{pack_intro}
 
 为第 {chapter_index + 1} 章「{ctx["title"]}」生成第 {batch_index + 1} 批任务，共 {batch_size} 个。
@@ -775,9 +785,10 @@ def _align_kill_desc(desc, count):
 
 def normalize_batch(batch, already, batch_index,
                     valid_structures=None, valid_entities=None,
-                    allowed_types=None):
+                    allowed_types=None, valid_items=None):
     valid_structures = set(valid_structures or [])
     valid_entities   = set(valid_entities or [])
+    valid_items      = set(valid_items or [])
     allowed_types    = set(allowed_types or ["item", "checkmark"])
     cleaned = []
     existing_keys = {q["key"] for q in already}
@@ -799,7 +810,7 @@ def normalize_batch(batch, already, batch_index,
         raw_type = q.get("type")
         raw_id = _clean_str(q.get("id", ""))
         qtype, qid, count = "checkmark", "", None
-        if raw_type == "item" and raw_id and "item" in allowed_types:
+        if raw_type == "item" and raw_id in valid_items and "item" in allowed_types:
             qtype, qid = "item", raw_id
             try:
                 count = max(1, int(q.get("count", 1)))
@@ -816,7 +827,7 @@ def normalize_batch(batch, already, batch_index,
             else:
                 count = random.randint(3, 10)
         else:
-            if raw_type in ("structure", "kill") and raw_id:
+            if raw_type in ("item", "structure", "kill"):
                 log(f"    [警告] {raw_type} ID 无效或未被允许: {raw_id}，降级为 checkmark")
             qtype, qid, count = "checkmark", "", None
         if count is None:
@@ -1052,6 +1063,9 @@ def generate_chapter(chapter_index, items, entities, structures,
 
     is_intro = (ctx["group_index"] == 0 and
                 ctx["title"] == C("PACK_INTRO_CHAPTER_TITLE", "整合包介绍"))
+    if is_intro and not C("GENERATE_PACK_INTRO", True):
+        log("  [介绍章节] GENERATE_PACK_INTRO=False，跳过")
+        return []
     if is_intro:
         return _generate_intro_chapter(max_tokens)
 
@@ -1061,6 +1075,9 @@ def generate_chapter(chapter_index, items, entities, structures,
     log(f"  物品池: {len(item_pool)} 个，实体池: {len(entity_pool)} 个，结构池: {len(struct_pool)} 个")
 
     allowed = list(ctx["task_types"])
+    # 打乱顺序，避免每次都只用到 ID 列表开头的内容（受 RANDOM_SEED 控制）
+    random.shuffle(item_pool)
+    random.shuffle(entity_pool)
     quests = []   # 【修复8】显式清空，防止跨章节残留
     for b in range(batches_per_chapter):
         log(f"  -- 第 {b + 1}/{batches_per_chapter} 批 --")
@@ -1078,6 +1095,7 @@ def generate_chapter(chapter_index, items, entities, structures,
             raw, quests, b,
             valid_structures=struct_pool,
             valid_entities=entity_pool,
+            valid_items=item_pool,
             allowed_types=allowed,
         )
         log(f"  [批次 {b + 1}] 获得 {len(cleaned)} 个任务")
@@ -1174,7 +1192,7 @@ def _to_ftb_quest_snbt(q, chapter_icon):
         })
     elif q["type"] == "kill" and q["id"]:
         tasks.append({
-            "count": LongInt(int(q.get("count", 1))),
+            "value": LongInt(int(q.get("count", 1))),
             "id": ID_POOL.new(),
             "entity": q["id"],
             "type": "kill",
@@ -1307,6 +1325,8 @@ def _build_chapter_dict(chapter_index, quests, chapter_icon, items, group_id):
     ctx = chapter_context(chapter_index)
     chapter_dict = {
         "id": chapter_id,
+        "filename": f"chapter_{chapter_index + 1:02d}",
+        "order_index": int(ctx["order_index"]),
         "title": ctx["title"],
         "icon": icon,
         "default_quest_shape": "circle",
@@ -1336,6 +1356,7 @@ def save_chapter_snbt(chapter_index, quests, chapter_icon, items, group_id, outp
 
 
 def save_chapter_groups_snbt(group_titles, output_dir):
+    """output_dir 为 quests 根目录。"""
     os.makedirs(output_dir, exist_ok=True)
     groups = []
     title_to_id = {}
@@ -1389,179 +1410,151 @@ def save_data_snbt(output_dir, pack_title=None):
     log(f"[保存] 全局配置 -> {path}（progression_mode={progression_mode}）")
 
 
+# ==================== SNBT 读取（供生成后检查使用） ====================
+_SNBT_TOKEN_RE = re.compile(r'\s+|,|("(?:\\.|[^"\\])*")|([{}\[\]:])|([^\s,{}\[\]:"]+)', re.S)
+
+
+def parse_snbt(text):
+    """解析本工具写出的 SNBT（逗号或换行分隔均可）。标量统一返回字符串。"""
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        m = _SNBT_TOKEN_RE.match(text, pos)
+        if not m:
+            raise ValueError(f"SNBT 无法解析，位置 {pos}")
+        pos = m.end()
+        if m.group(1) is not None:
+            tokens.append(("v", re.sub(r"\\(.)", r"\1", m.group(1)[1:-1], flags=re.S)))
+        elif m.group(2) is not None:
+            tokens.append(("p", m.group(2)))
+        elif m.group(3) is not None:
+            tokens.append(("v", m.group(3)))
+    it = iter(tokens)
+
+    def value(tok):
+        if tok == ("p", "{"):
+            d = {}
+            while True:
+                k = next(it)
+                if k == ("p", "}"):
+                    return d
+                if next(it) != ("p", ":"):
+                    raise ValueError(f"SNBT 缺少冒号: {k[1]}")
+                d[k[1]] = value(next(it))
+        if tok == ("p", "["):
+            out = []
+            while True:
+                t = next(it)
+                if t == ("p", "]"):
+                    return out
+                out.append(value(t))
+        if tok[0] != "v":
+            raise ValueError(f"SNBT 意外符号: {tok[1]}")
+        return tok[1]
+
+    try:
+        return value(next(it))
+    except StopIteration:
+        raise ValueError("SNBT 内容不完整")
+
+
+def _load_chapter_graphs(output_dir):
+    """返回 {文件名: {quest_id: [依赖 id, ...]}}。解析失败会直接抛错，不会静默放过。"""
+    graphs = {}
+    if not os.path.isdir(output_dir):
+        return graphs
+    for fname in sorted(os.listdir(output_dir)):
+        if not (fname.startswith("chapter_") and fname.endswith(".snbt")):
+            continue
+        with open(os.path.join(output_dir, fname), "r", encoding="utf-8") as f:
+            data = parse_snbt(f.read())
+        graphs[fname] = {
+            q["id"]: list(q.get("dependencies", []))
+            for q in data.get("quests", [])
+        }
+    return graphs
+
+
 # ==================== 【修复9】跨章节依赖检查 ====================
 def check_cross_chapter_dependencies(output_dir):
-    """生成结束后，扫描所有 chapter_*.snbt，检查依赖 ID 是否跨章节。"""
-    chapter_files = sorted(
-        f for f in os.listdir(output_dir)
-        if f.startswith("chapter_") and f.endswith(".snbt")
-    )
-    if not chapter_files:
+    """生成结束后，扫描所有 chapter_*.snbt，检查依赖 ID 是否跨章节或不存在。"""
+    graphs = _load_chapter_graphs(output_dir)
+    if not graphs:
         log("[跨章节检查] 未找到 chapter_*.snbt，跳过")
         return 0
-
-    chapter_quest_ids = {}
-    chapter_deps = {}
-    for fname in chapter_files:
-        path = os.path.join(output_dir, fname)
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-        ids = set(re.findall(r'^\s*id:\s*"?(\d+)"?', text, re.M))
-        quest_blocks = re.findall(
-            r'\{\s*id:\s*"?(\d+)"?,.*?tasks:', text, re.S
-        )
-        chapter_quest_ids[fname] = set(quest_blocks) if quest_blocks else ids
-        deps = []
-        for m in re.finditer(
-            r'\{\s*id:\s*"?(\d+)"?,.*?dependencies:\s*\[(.*?)\]',
-            text, re.S
-        ):
-            qid = m.group(1)
-            dep_ids = re.findall(r'"(\d+)"', m.group(2))
-            deps.append((qid, dep_ids))
-        chapter_deps[fname] = deps
-
-    id_to_chapter = {}
-    for fname, ids in chapter_quest_ids.items():
-        for iid in ids:
-            if iid in id_to_chapter:
-                log(f"[跨章节检查] 警告: id {iid} 同时出现在 "
-                    f"{id_to_chapter[iid]} 和 {fname}（ID 冲突）")
-            id_to_chapter[iid] = fname
-
-    cross_count = 0
-    for fname, deps in chapter_deps.items():
-        for qid, dep_ids in deps:
-            for dep_id in dep_ids:
-                owner = id_to_chapter.get(dep_id)
-                if owner is None:
-                    log(f"[跨章节检查] 警告: {fname} 中 quest {qid} "
-                        f"依赖了不存在的 id {dep_id}")
-                    cross_count += 1
-                elif owner != fname:
-                    log(f"[跨章节检查] ✗ 跨章节依赖: "
-                        f"{fname} 中 quest {qid} -> {dep_id} "
-                        f"（属于 {owner}）")
-                    cross_count += 1
-
-    if cross_count:
-        log(f"\n[跨章节检查] 发现 {cross_count} 条跨章节/无效依赖！")
-        log("[跨章节检查] 这些依赖可能触发 FTB 排除判定递归，请检查生成逻辑。")
+    owner = {}
+    for fname, graph in graphs.items():
+        for qid in graph:
+            if qid in owner:
+                log(f"[跨章节检查] 警告: id {qid} 同时出现在 {owner[qid]} 和 {fname}")
+            owner[qid] = fname
+    bad = 0
+    for fname, graph in graphs.items():
+        for qid, deps in graph.items():
+            for dep in deps:
+                if dep not in graph:
+                    where = owner.get(dep, "不存在")
+                    log(f"[跨章节检查] ✗ {fname} 中 quest {qid} -> {dep}（{where}）")
+                    bad += 1
+    if bad:
+        log(f"\n[跨章节检查] 发现 {bad} 条跨章节/无效依赖！")
     else:
-        log(f"\n[跨章节检查] ✓ 全部 {len(chapter_files)} 个章节文件，"
-            f"未发现跨章节依赖。")
-    return cross_count
+        log(f"\n[跨章节检查] ✓ 全部 {len(graphs)} 个章节文件，未发现跨章节依赖。")
+    return bad
 
 
 # ==================== 【修复12】本章内环检测 ====================
 def check_cycles(output_dir):
-    """生成结束后，扫描所有 chapter_*.snbt，检查本章内是否存在循环依赖。"""
-    chapter_files = sorted(
-        f for f in os.listdir(output_dir)
-        if f.startswith("chapter_") and f.endswith(".snbt")
-    )
-    if not chapter_files:
+    """生成结束后，检查每个章节内是否存在循环依赖。"""
+    graphs = _load_chapter_graphs(output_dir)
+    if not graphs:
         log("[环检测] 未找到 chapter_*.snbt，跳过")
         return 0
+    total = 0
+    for fname, graph in graphs.items():
+        color = {}
 
-    total_cycles = 0
-    for fname in chapter_files:
-        path = os.path.join(output_dir, fname)
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-
-        quest_ids = set(re.findall(r'\{\s*id:\s*"?(\d+)"?,.*?tasks:', text, re.S))
-        graph = {qid: [] for qid in quest_ids}
-        for m in re.finditer(
-            r'\{\s*id:\s*"?(\d+)"?,.*?dependencies:\s*\[(.*?)\]',
-            text, re.S
-        ):
-            qid = m.group(1)
-            dep_ids = re.findall(r'"(\d+)"', m.group(2))
-            if qid in graph:
-                graph[qid] = [d for d in dep_ids if d in quest_ids]
-
-        color = {nid: 0 for nid in graph}
-        cycles_found = []
-
-        def dfs_cycle(node, stack):
+        def dfs(node, stack):
+            nonlocal total
             color[node] = 1
             stack.append(node)
             for dep in graph[node]:
-                c = color.get(dep, 0)
-                if c == 1:
-                    try:
-                        idx = stack.index(dep)
-                        cycle_path = stack[idx:] + [dep]
-                    except ValueError:
-                        cycle_path = [node, dep]
-                    cycles_found.append(cycle_path)
-                elif c == 0:
-                    dfs_cycle(dep, stack)
+                if dep not in graph:
+                    continue
+                if color.get(dep) == 1:
+                    total += 1
+                    log(f"[环检测] ✗ {fname}: " + " -> ".join(stack[stack.index(dep):] + [dep]))
+                elif dep not in color:
+                    dfs(dep, stack)
             stack.pop()
             color[node] = 2
 
-        for nid in list(graph):
-            if color[nid] == 0:
-                dfs_cycle(nid, [])
-
-        if cycles_found:
-            total_cycles += len(cycles_found)
-            log(f"[环检测] ✗ {fname} 发现 {len(cycles_found)} 个环：")
-            for cyc in cycles_found[:5]:
-                log(f"    → {' -> '.join(cyc)}")
-            if len(cycles_found) > 5:
-                log(f"    ... 还有 {len(cycles_found) - 5} 个环未列出")
-
-    if total_cycles:
-        log(f"\n[环检测] 发现 {total_cycles} 个循环依赖！")
-        log("[环检测] 循环依赖会触发 FTB isQuestObjectExcluded 递归爆栈。")
+        for nid in graph:
+            if nid not in color:
+                dfs(nid, [])
+    if total:
+        log(f"\n[环检测] 发现 {total} 个循环依赖！")
     else:
-        log(f"\n[环检测] ✓ 全部 {len(chapter_files)} 个章节文件，未发现循环依赖。")
-    return total_cycles
+        log(f"\n[环检测] ✓ 全部 {len(graphs)} 个章节文件，未发现循环依赖。")
+    return total
 
 
 # ==================== 【修复13】依赖繁简检查 ====================
 def check_dependency_complexity(output_dir, threshold=3):
-    """扫描生成的 SNBT，统计每个章节的依赖数量，报告过繁章节。
-
-    threshold：单个任务依赖数超过此值即视为“过繁”。
-    """
-    chapter_files = sorted(
-        f for f in os.listdir(output_dir)
-        if f.startswith("chapter_") and f.endswith(".snbt")
-    )
-    if not chapter_files:
+    """统计每个章节的依赖数量，单个任务依赖数超过 threshold 视为过繁。"""
+    graphs = _load_chapter_graphs(output_dir)
+    if not graphs:
         log("[繁简检查] 未找到 chapter_*.snbt，跳过")
         return 0
-
-    total_heavy = 0
-    for fname in chapter_files:
-        path = os.path.join(output_dir, fname)
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-
-        dep_counts = []
-        for m in re.finditer(r'dependencies:\s*\[(.*?)\]', text, re.S):
-            ids = re.findall(r'"(\d+)"', m.group(1))
-            dep_counts.append(len(ids))
-
-        heavy = [c for c in dep_counts if c > threshold]
-        avg = sum(dep_counts) / len(dep_counts) if dep_counts else 0
-        total_heavy += len(heavy)
-
-        if heavy:
-            log(f"[繁简检查] {fname}: {len(dep_counts)} 个任务，"
-                f"平均依赖 {avg:.2f}，{len(heavy)} 个任务依赖 > {threshold}")
-        else:
-            log(f"[繁简检查] ✓ {fname}: {len(dep_counts)} 个任务，"
-                f"平均依赖 {avg:.2f}，无过繁任务")
-
-    if total_heavy:
-        log(f"\n[繁简检查] 共 {total_heavy} 个任务依赖过繁（> {threshold}）")
-    else:
-        log(f"\n[繁简检查] ✓ 全部章节依赖繁简正常。")
-    return total_heavy
+    total = 0
+    for fname, graph in graphs.items():
+        counts = [len(d) for d in graph.values()]
+        heavy = sum(1 for c in counts if c > threshold)
+        total += heavy
+        avg = sum(counts) / len(counts) if counts else 0
+        log(f"[繁简检查] {fname}: {len(counts)} 个任务，平均依赖 {avg:.2f}，"
+            f"{heavy} 个任务依赖 > {threshold}")
+    return total
 
 
 # ==================== 主流程 ====================
@@ -1603,13 +1596,14 @@ def main():
         random.seed(seed)
         log(f"[随机种子] {seed}")
 
-    chapters_output = C("CHAPTERS_OUTPUT_DIR", os.path.join(C("OUTPUT_DIR", "output"), "chapters"))
+    quests_output = os.path.join(C("OUTPUT_DIR", "output"), "quests")
+    chapters_output = os.path.join(quests_output, "chapters")
     os.makedirs(chapters_output, exist_ok=True)
 
     # 先生成全局配置与章节组
-    save_data_snbt(chapters_output)
+    save_data_snbt(quests_output)
     group_titles = [g.get("title", "") for g in C("CHAPTER_GROUPS", [])]
-    title_to_group_id = save_chapter_groups_snbt(group_titles, chapters_output)
+    title_to_group_id = save_chapter_groups_snbt(group_titles, quests_output)
 
     flat = cfg.flatten_chapters()
     total = len(flat)
@@ -1657,7 +1651,7 @@ def main():
 
     log("\n" + "=" * 60)
     log(f"生成结束：成功 {success}/{total} 章")
-    log(f"输出目录: {chapters_output}")
+    log(f"输出目录: {quests_output}")
     log(f"跨章节依赖: {cross} 条" + ("（安全）" if cross == 0 else "（请检查上方日志）"))
     log(f"循环依赖: {cycles} 个" + ("（安全）" if cycles == 0 else "（请检查上方日志）"))
     log(f"过繁依赖任务: {heavy} 个" + ("（安全）" if heavy == 0 else "（请检查上方日志）"))

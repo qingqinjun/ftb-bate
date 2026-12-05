@@ -21,7 +21,7 @@ A2. 游戏内执行指令
 执行后，聊天框会提示：§aID 导出完成: <路径>。
 
 A3. 转移文件到工作目录
-去你的存档目录下（通常是 saves/你的存档名/dumpids/），找到核心的 4 个 JSON 文件：
+去你的存档目录下（通常是 saves/你的存档名/dumpids/），找到需要的 4 个 JSON 文件：
 
 · items.json（物品）
 · entities.json（实体）
@@ -107,8 +107,22 @@ python ftb-bate.py
 ```
 
 C4. 自动生成过程
-程序启动后会直接读取数据并请求 AI 生成任务，不再有任何询问交互。
-等待 AI 跑完，你会在 py 目录下看到生成的 output 文件夹，里面有 quests.json 和 reward_tables.snbt。
+在终端里直接运行时，程序会先询问每章批次数、每批任务数和 max_tokens，直接回车即用默认值。
+跑完后在 config.py 的 OUTPUT_DIR 下得到：
+
+```text
+output/
+└── quests/
+    ├── data.snbt
+    ├── chapter_groups.snbt
+    └── chapters/
+        ├── chapter_01.snbt
+        └── ...
+```
+
+C5. 放进整合包
+先备份原有任务书，再把 quests 文件夹放到整合包的 config/ftbquests/ 下。
+重新生成前请清空 output 文件夹，避免上次的章节文件残留。
 
 ---
 

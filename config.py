@@ -35,7 +35,7 @@ STRUCTURES_FILE   = os.path.join(BASE_DIR, "structures.json")
 ENTITIES_FILE     = os.path.join(BASE_DIR, "entities.json")
 
 OUTPUT_DIR          = os.path.join(BASE_DIR, "output")
-CHAPTERS_OUTPUT_DIR = os.path.join(OUTPUT_DIR, "chapters")
+# 任务书固定输出到 OUTPUT_DIR/quests/（其下为 chapters/）
 
 # 【可选】日志文件路径，留空则用 "logs/ftb_bate.log"
 LOG_FILE = os.path.join(BASE_DIR, "logs", "ftb_bate.log")
@@ -120,6 +120,9 @@ PACK_INTRO_GROUP_TITLE    = "整合包介绍"
 
 
 # ==================== 生成规模 ====================
+# 每批发给 AI 的 ID 数量（同一章内按批次轮换）
+PROMPT_ITEM_SAMPLE   = 100
+PROMPT_ENTITY_SAMPLE = 50
 TASKS_PER_CHAPTER = 55
 BATCH_SIZE        = 10
 FILE_RETRY        = 5
